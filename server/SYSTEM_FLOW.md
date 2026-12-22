@@ -94,14 +94,12 @@ Protocols:
 }
 ```
 
-2. Request-trip service executes Redis optimistic locking flow:
-   - `WATCH trip:requested:<id>`
+2. Request-trip service claims the trip:
    - Validate trip exists and driver is eligible (present in nearby drivers list)
-   - `MULTI` transaction:
+   - Run one atomic Lua script (`EVAL`):
+     - `DEL trip:requested:<id>`; stop if it was already gone
      - `SET trip:active:<id> <activeTripPayload> EX <ttl>`
-     - `DEL trip:requested:<id>`
-   - `EXEC`
-3. If transaction succeeds:
+3. If this driver claimed the trip:
    - Driver receives `trip.accepted`
    - Rider receives `trip.accepted`
 4. If trip unavailable/already claimed:
@@ -136,7 +134,7 @@ Protocols:
   - Requested trip cache (`trip:requested:*`)
   - Active trip cache (`trip:active:*`)
   - Pub/sub broadcast (`ride-requests`)
-  - Atomic accept transition (`WATCH` + `MULTI/EXEC`)
+  - Atomic accept transition (Lua script via `EVAL`)
 
 ### Socket interactions
 
