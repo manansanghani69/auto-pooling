@@ -14,6 +14,14 @@ const TRIP_CACHE_KEY_PREFIX = Object.freeze({
   CANCEL: 'trip:cancel',
 });
 
+// A script, not WATCH/MULTI: all sockets share one Redis connection, and WATCH is
+// per connection, so one driver's EXEC would clear the watch of another driver.
+const CLAIM_REQUESTED_TRIP_SCRIPT = `
+if redis.call('DEL', KEYS[1]) == 0 then return 0 end
+redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[2])
+return 1
+`;
+
 function getTripStateCacheKey(prefix, tripRequestId) {
   return `${prefix}:${tripRequestId}`;
 }
@@ -124,35 +132,27 @@ export async function requestRide({ userId, pickupLocation, dropoffLocation }) {
   return requestedTrip;
 }
 
-export async function acceptRide({ driverId, tripRequestId }) {
+async function claimRequestedTrip(tripRequestId, activeTrip) {
   const requestedTripKey = getRequestedTripKey(tripRequestId);
-  const activeTripKey = getActiveTripKey(tripRequestId);
+  const requestedTripTtlSeconds = await redisClient.ttl(requestedTripKey);
+  const claimed = await redisClient.eval(
+    CLAIM_REQUESTED_TRIP_SCRIPT,
+    2,
+    requestedTripKey,
+    getActiveTripKey(tripRequestId),
+    JSON.stringify({ trip: activeTrip }),
+    getRedisTtl(requestedTripTtlSeconds)
+  );
+  return claimed === 1;
+}
 
-  await redisClient.watch(requestedTripKey);
+export async function acceptRide({ driverId, tripRequestId }) {
+  const requestedTrip = await getCachedTrip(TRIP_CACHE_KEY_PREFIX.REQUESTED, tripRequestId);
+  if (!requestedTrip || !isDriverEligible(requestedTrip, driverId)) return null;
 
-  try {
-    const requestedTrip = await getCachedTrip(TRIP_CACHE_KEY_PREFIX.REQUESTED, tripRequestId);
-    if (!requestedTrip || !isDriverEligible(requestedTrip, driverId)) {
-      await redisClient.unwatch();
-      return null;
-    }
-
-    const requestedTripTtlSeconds = await redisClient.ttl(requestedTripKey);
-    const activeTrip = buildActiveTrip(requestedTrip, driverId);
-    const payload = JSON.stringify({ trip: activeTrip });
-    const ttlSeconds = getRedisTtl(requestedTripTtlSeconds);
-    const transactionResult = await redisClient
-      .multi()
-      .set(activeTripKey, payload, 'EX', ttlSeconds)
-      .del(requestedTripKey)
-      .exec();
-
-    if (transactionResult === null) return null;
-    return activeTrip;
-  } catch (error) {
-    await redisClient.unwatch();
-    throw error;
-  }
+  const activeTrip = buildActiveTrip(requestedTrip, driverId);
+  const claimed = await claimRequestedTrip(tripRequestId, activeTrip);
+  return claimed ? activeTrip : null;
 }
 
 export async function publishRideRequest(request) {
